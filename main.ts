@@ -168,6 +168,12 @@ const NEXT1 = Array.from({ length: 7 }, (_, last) => {
   return Int8Array.from(out);
 });
 const NEXT2 = Array.from({ length: 7 }, (_, last) => Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3))));
+const FACE_OF = Int8Array.from({ length: 18 }, (_, m) => (m / 3) | 0);
+// A phase-1 path whose last move is itself a phase-2 move arrived at the
+// subgroup a move early: dropping that move leaves the state in the subgroup
+// all the same, and the same solution comes back one depth before with a move
+// of slack. So the deepest move of a phase-1 path is never a phase-2 move.
+const NEXT1_LAST = Array.from({ length: 7 }, (_, last) => Int8Array.from([...NEXT1[last]].filter((m) => M2IDX[m] < 0)));
 
 // ------------------------------------------------------------------- tables
 function compose(a, b) { const r = new Array(a.length); for (let i = 0; i < a.length; i++) r[i] = a[b[i]]; return r; }
@@ -209,19 +215,23 @@ function bfsProduct(nA, nB, aMove, bMove, nm, stride, rootA, rootB) {
   const scaled = new Int32Array(aMove.length);
   for (let i = 0; i < aMove.length; i++) scaled[i] = aMove[i] * nB;
   let src = new Int32Array(size), dst = new Int32Array(size);
+  const seen = new Uint8Array((size + 7) >> 3);
+  const shift = 31 - Math.clz32(nB);
+  const pow2 = (nB & (nB - 1)) === 0;
   const root = rootA * nB + rootB;
-  dist[root] = 0; src[0] = root;
+  dist[root] = 0; seen[root >> 3] = 1 << (root & 7); src[0] = root;
   let count = 1, depth = 0, done = 1;
   while (count > 0) {
     depth++;
     let nc = 0;
     for (let i = 0; i < count; i++) {
       const s = src[i];
-      const pa = (s / nB) | 0, pb = s - pa * nB;
+      const pa = pow2 ? s >>> shift : (s / nB) | 0, pb = s - pa * nB;
       const ra = pa * stride, rb = pb * stride;
       for (let k = 0; k < nm; k++) {
         const j = scaled[ra + k] + bMove[rb + k];
-        if (dist[j] === 255) { dist[j] = depth; done++; dst[nc++] = j; }
+        const byte = j >> 3, bit = 1 << (j & 7);
+        if ((seen[byte] & bit) === 0) { seen[byte] |= bit; dist[j] = depth; done++; dst[nc++] = j; }
       }
     }
     const t = src; src = dst; dst = t; count = nc;
@@ -283,7 +293,7 @@ function solveCube(cube0, budget, cap, maxD1, initBest) {
     for (let k = 0; k < n; k++) {
       const m = nx[k], mi = M2IDX[m];
       path[depth] = m;
-      if (phase2(depth + 1, togo - 1, cp2[cp * 10 + mi], ep2[ep * 10 + mi], sp2[sp * 10 + mi], (m / 3) | 0)) return true;
+      if (phase2(depth + 1, togo - 1, cp2[cp * 10 + mi], ep2[ep * 10 + mi], sp2[sp * 10 + mi], FACE_OF[m])) return true;
       if (stop || capHit) return false;
     }
     return false;
@@ -292,7 +302,7 @@ function solveCube(cube0, budget, cap, maxD1, initBest) {
   function tryPhase2(depth, bound) {
     applyPath(depth);
     const cp = permIndex(work.cp, 8, 0), ep = permIndex(work.ep, 8, 0), sp = permIndex(work.ep, 4, 8);
-    const last = depth === 0 ? 6 : (path[depth - 1] / 3) | 0;
+    const last = depth === 0 ? 6 : FACE_OF[path[depth - 1]];
     const key = ((cp * N_SP + sp) * N_EPUD + ep) * 7 + last;
     const hit = cache.get(key);
     if (hit !== undefined && hit.length <= bound) {
@@ -327,16 +337,18 @@ function solveCube(cube0, budget, cap, maxD1, initBest) {
       }
       return;
     }
-    const ha = p1a[tw * N_SLICE + sl], hb = p1b[fl * N_SLICE + sl], hc = p1c[tw * N_FLIP + fl];
-    let h = ha > hb ? ha : hb;
-    if (hc > h) h = hc;
-    if (h > togo) return;
-    if (depth + h > limit) return;
-    const nx = NEXT1[last], n = nx.length;
+    const room = limit - depth;
+    const hc = p1c[tw * N_FLIP + fl];
+    if (hc > togo || hc > room) return;
+    const ha = p1a[tw * N_SLICE + sl];
+    if (ha > togo || ha > room) return;
+    const hb = p1b[fl * N_SLICE + sl];
+    if (hb > togo || hb > room) return;
+    const nx = togo === 1 ? NEXT1_LAST[last] : NEXT1[last], n = nx.length;
     for (let k = 0; k < n; k++) {
       const m = nx[k];
       path[depth] = m;
-      phase1(depth + 1, togo - 1, twist[tw * 18 + m], flip[fl * 18 + m], slice[sl * 18 + m], (m / 3) | 0, limit);
+      phase1(depth + 1, togo - 1, twist[tw * 18 + m], flip[fl * 18 + m], slice[sl * 18 + m], FACE_OF[m], limit);
       if (stop) return;
     }
   }
