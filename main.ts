@@ -442,8 +442,8 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // One cube gets K orientations plus the inverse of each, every one a search of
 // its own; the budgets are node counts, so two runs write the same bytes.
 const ORIENTATIONS = 7;
-const PER_FAMILY = 1200000;
-const PHASE2_CAP = 3000;
+const PER_FAMILY = 900000;
+const PHASE2_CAP = 2500;
 const MAX_PHASE1 = 12;
 const FALLBACK = 4000000;
 
