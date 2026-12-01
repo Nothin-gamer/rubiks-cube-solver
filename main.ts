@@ -15,6 +15,14 @@
 // family, since a solution of the inverse solves the cube read backwards. The
 // shortest solution of any family wins, mapped back face for face.
 //
+// Each family is told the length of the best solution so far, so its nodes go
+// into looking for something shorter rather than re-finding what the previous
+// family already had. The set then has one node pool: a first pass over every
+// cube, and whatever the pool has left goes to the cubes whose answers came out
+// long, where a shorter one is still plausible, spread over more orientations
+// than the first pass could afford. Which cubes those are follows from node
+// counts and answer lengths alone, so the split is the same in both executions.
+//
 // The search counts nodes, never the clock, so two runs on the same set write
 // identical bytes. The cubie face-turn permutations are the standard ones (the
 // kit's baselines/two-phase/cube.mjs documents the same model); the algorithm
@@ -130,8 +138,8 @@ function permIndex(a, n, off) {
   let idx = 0;
   for (let i = 0; i < n; i++) {
     let cnt = 0;
-    const ai = a[off + i];
-    for (let j = i + 1; j < n; j++) if (a[off + j] < ai) cnt++;
+    const cur = a[off + i];
+    for (let j = i + 1; j < n; j++) if (a[off + j] < cur) cnt++;
     idx += cnt * FACT[n - 1 - i];
   }
   return idx;
@@ -439,13 +447,51 @@ const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// One cube gets K orientations plus the inverse of each, every one a search of
-// its own; the budgets are node counts, so two runs write the same bytes.
-const ORIENTATIONS = 7;
-const PER_FAMILY = 900000;
+// A first pass buys each cube a handful of orientations; a cube whose answer is
+// still long earns retries under more of them. Every number here is a node
+// count, so two runs on the same set write the same bytes.
+const FIRST_FAMILIES = 7;
+const FIRST_INVERSES = 1;
+const FIRST_BUDGET = 500000;
 const PHASE2_CAP = 2500;
+const RETRY_FAMILIES = 12;
+const RETRY_CAP = 800;
+const RETRY_AT = 20;
+const RETRY_ROUNDS = 2;
+const RETRY_MAX_PER_CUBE = 12000000;
+const SET_NODES = 56000000;
 const MAX_PHASE1 = 12;
 const FALLBACK = 4000000;
+
+// The orientations of one cube, each a search of its own: whole-cube rotations
+// and, for as many of them as asked, the inverse cube as well.
+function familyList(text, cube, rotations, inverses) {
+  const out = [{ cube, back: null, inv: false }];
+  for (let i = 1; i < rotations; i++) {
+    let rc = null;
+    try { rc = parseCube(rotateFacelets(text, ROTS[i])); } catch { rc = null; }
+    if (rc) out.push({ cube: rc, back: backMap(ROTS[i]), inv: false });
+  }
+  for (let i = 0; i < inverses && i < out.length; i++) {
+    const f = out[i];
+    out.push({ cube: invertCube(f.cube), back: f.back, inv: true });
+  }
+  return out;
+}
+
+// Run one family list under one budget, each family told the best length so far.
+function runFamilies(fams, budget, cap, bestLen) {
+  let best = null, len = bestLen, nodes = 0;
+  for (const f of fams) {
+    const r = solveCube(f.cube, budget, cap, MAX_PHASE1, len);
+    nodes += r.nodes;
+    if (!r.moves) continue;
+    let seq = f.inv ? invertMoves(r.moves) : r.moves;
+    if (f.back) seq = seq.map((x) => f.back[x]);
+    if (!best || seq.length < best.length) { best = seq; len = seq.length; }
+  }
+  return { best, nodes };
+}
 
 init();
 
@@ -453,32 +499,45 @@ const ids = readdirSync(I).filter((id) => {
   try { readFileSync(join(I, id, 'cube.txt')); return true; } catch { return false; }
 }).sort();
 
-for (const id of ids) {
+const cubes = ids.map((id) => {
   const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-  const cube = parseCube(text);
-  let best = null;
-  if (cube !== null) {
-    const families = [{ cube, back: null, inv: false }];
-    for (let i = 1; i < ORIENTATIONS; i++) {
-      let rc = null;
-      try { rc = parseCube(rotateFacelets(text, ROTS[i])); } catch { rc = null; }
-      if (rc) families.push({ cube: rc, back: backMap(ROTS[i]), inv: false });
-    }
-    // the inverse cube is a family of its own
-    families.push({ cube: invertCube(cube), back: null, inv: true });
-    for (const f of families) {
-      const r = solveCube(f.cube, PER_FAMILY, PHASE2_CAP, MAX_PHASE1, 0);
-      if (!r.moves) continue;
-      let seq = f.inv ? invertMoves(r.moves) : r.moves;
-      if (f.back) seq = seq.map((x) => f.back[x]);
-      if (!best || seq.length < best.length) best = seq;
-    }
-    // A cube with no answer costs its whole share: search once more, wider.
-    if (!best) {
-      const r = solveCube(cube, FALLBACK, PHASE2_CAP, MAX_PHASE1, 0);
-      if (r.moves) best = r.moves;
-    }
+  return { id, text, cube: parseCube(text), best: null, nodes: 0 };
+});
+
+let spent = 0;
+for (const c of cubes) {
+  if (c.cube === null) continue;
+  const r = runFamilies(familyList(c.text, c.cube, FIRST_FAMILIES, FIRST_INVERSES), FIRST_BUDGET, PHASE2_CAP, 0);
+  c.best = r.best;
+  c.nodes += r.nodes;
+  spent += r.nodes;
+}
+
+// Whatever the pool has left goes to the cubes that came out long, spread over
+// more orientations than the first pass could afford.
+for (let round = 0; round < RETRY_ROUNDS; round++) {
+  const hard = cubes.filter((c) => c.best !== null && c.best.length >= RETRY_AT);
+  const left = SET_NODES - spent;
+  if (!hard.length || left <= 0) break;
+  const pool = Math.min(left, hard.length * RETRY_MAX_PER_CUBE);
+  const perFamily = Math.floor(pool / hard.length / (RETRY_FAMILIES * 2));
+  if (perFamily < 20000) break;
+  let used = 0;
+  for (const c of hard) {
+    const r = runFamilies(familyList(c.text, c.cube, RETRY_FAMILIES, RETRY_FAMILIES), perFamily, RETRY_CAP, c.best.length);
+    c.nodes += r.nodes;
+    used += r.nodes;
+    if (r.best !== null && r.best.length < c.best.length) c.best = r.best;
   }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), (best ? best.map(moveName).join(' ') : '') + '\n');
+  spent += used;
+}
+
+for (const c of cubes) {
+  // A cube with no answer costs its whole share: search once more, wider.
+  if (c.cube !== null && c.best === null) {
+    const r = solveCube(c.cube, FALLBACK, PHASE2_CAP, MAX_PHASE1, 0);
+    if (r.moves) c.best = r.moves;
+  }
+  mkdirSync(join(O, c.id), { recursive: true });
+  writeFileSync(join(O, c.id, 'solution.txt'), (c.best ? c.best.map(moveName).join(' ') : '') + '\n');
 }
