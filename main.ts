@@ -199,10 +199,15 @@ function moveTable(size, set, get, moves) {
   }
   return table;
 }
-// Breadth-first distance table over a product of two coordinates.
+// Breadth-first distance table over a product of two coordinates. The move of
+// the first coordinate is stored pre-multiplied by the second's size, so a
+// transition is one addition; what is left is the random touch of the distance
+// byte, which is the table's real cost.
 function bfsProduct(nA, nB, aMove, bMove, nm, stride, rootA, rootB) {
   const size = nA * nB;
   const dist = new Uint8Array(size).fill(255);
+  const scaled = new Int32Array(aMove.length);
+  for (let i = 0; i < aMove.length; i++) scaled[i] = aMove[i] * nB;
   let src = new Int32Array(size), dst = new Int32Array(size);
   const root = rootA * nB + rootB;
   dist[root] = 0; src[0] = root;
@@ -215,7 +220,7 @@ function bfsProduct(nA, nB, aMove, bMove, nm, stride, rootA, rootB) {
       const pa = (s / nB) | 0, pb = s - pa * nB;
       const ra = pa * stride, rb = pb * stride;
       for (let k = 0; k < nm; k++) {
-        const j = aMove[ra + k] * nB + bMove[rb + k];
+        const j = scaled[ra + k] + bMove[rb + k];
         if (dist[j] === 255) { dist[j] = depth; done++; dst[nc++] = j; }
       }
     }
@@ -322,7 +327,9 @@ function solveCube(cube0, budget, cap, maxD1, initBest) {
       }
       return;
     }
-    const h = Math.max(p1a[tw * N_SLICE + sl], p1b[fl * N_SLICE + sl], p1c[tw * N_FLIP + fl]);
+    const ha = p1a[tw * N_SLICE + sl], hb = p1b[fl * N_SLICE + sl], hc = p1c[tw * N_FLIP + fl];
+    let h = ha > hb ? ha : hb;
+    if (hc > h) h = hc;
     if (h > togo) return;
     if (depth + h > limit) return;
     const nx = NEXT1[last], n = nx.length;
